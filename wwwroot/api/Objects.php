@@ -279,6 +279,22 @@ class Objects {
         }
     } 
    
+    /*
+     * 2026.12.07 POST v2/Objects/dict/options：匯入時依 Option List 新增選項（F04.06）
+     * content：JSON 字串（避免選項多時超過 max_input_vars），格式見 BZObject::add_dict_options
+     */
+    public static function dict_options($args,$path_params) {
+        $content = isset($args['content']) ? $args['content'] : NULL;
+        if (is_string($content))
+            $content = json_decode($content, true);
+        list($success,$data) = BZObject::add_dict_options($content);
+        if ($success) {
+            return outSuccess($data,count($data['added']));
+        } else {
+            return output(false, 'add options fail', $data, count($data['added']));
+        }
+    }
+
     public static function check_objects($args,$path_params) {
         //echo "check_objects\n";
         list($success,$data) = BZObject::precheck_objects($args['content']);

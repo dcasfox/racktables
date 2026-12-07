@@ -2430,5 +2430,155 @@ class BZObject {
         return BZObject::import_procedure($new_objects,$err_rows);
     }
 
+    /*
+     * 2026.12.07 匯入時依 Option List 新增選項（F04.06）
+     * input : array(array('header' => Option List 欄位標題,
+     *                     'attr' => 欄位名稱,
+     *                     'is_hw' => 1|0（是否為 HW Type）,
+     *                     'objtypes' => array(物件類型名稱, ...),
+     *                     'values' => array(選項, ...)), ...)
+     * output : array(成功與否, array('added' => array(array('header','value','objtypes')...),
+     *                               'errors' => array(array('header','value','msg')...),
+     *                               'warnings' => array(array('header','value','msg')...),
+     *                               'skipped' => array(array('header','msg')...)))
+     * 同一個 chapter 只新增一次；比對時 %GPASS%/%GSKIP% 視為空白、不分大小寫
+     * 找不到對應的選項清單（例如檔案中已刪掉該類型的工作表）時略過該欄，不當成錯誤
+     * 一般 dict 欄位匯入時是精確比對（getDictAttrValueListByName），只差大小寫或空白時不新增，改回傳 warning
+     */
+    public static function add_dict_options($content) {
+        $added = array();
+        $errors = array();
+        $warnings = array();
+        $skipped = array();
+        if (! is_array($content)) {
+            $errors[] = array('header' => '', 'value' => '', 'msg' => 'invalid content');
+            return array(False, array('added' => $added, 'errors' => $errors, 'warnings' => $warnings, 'skipped' => $skipped));
+        }
+
+        $known = array(); // chapter_id => array(正規化後的值 => 匯入比對用的顯示值)
+        foreach ($content as $column) {
+            $header = isset($column['header']) ? strval($column['header']) : '';
+            $attrName = isset($column['attr']) ? trim(strval($column['attr'])) : '';
+            $isHw = ! empty($column['is_hw']);
+            $objtypes = (isset($column['objtypes']) && is_array($column['objtypes'])) ? array_values($column['objtypes']) : array();
+            $values = (isset($column['values']) && is_array($column['values'])) ? $column['values'] : array();
+            if (empty($values))
+                continue;
+            if ((! $isHw && $attrName === '') || empty($objtypes)) {
+                $errors[] = array('header' => $header, 'value' => '', 'msg' => 'invalid option column');
+                continue;
+            }
+
+            try {
+                $chapters = DALObject::getDictChapters($attrName, $isHw, $objtypes);
+            } catch (Exception $e) {
+                $errors[] = array('header' => $header, 'value' => '', 'msg' => $e->getMessage());
+                continue;
+            }
+            if (empty($chapters)) {
+                // 匯入的工作表沒有用到這個選項清單，略過不影響匯入
+                $skipped[] = array('header' => $header, 'msg' => 'option list not found in asset system');
+                continue;
+            }
+
+            $newChapterIds = array();
+            foreach (array_keys($chapters) as $chapterId) {
+                if (! isset($known[$chapterId]))
+                    $newChapterIds[] = $chapterId;
+            }
+            if (! empty($newChapterIds)) {
+                $existing = DALObject::getDictValues($newChapterIds);
+                foreach ($newChapterIds as $chapterId) {
+                    $known[$chapterId] = array();
+                    if (isset($existing[$chapterId]))
+                        self::rememberDictValues($known[$chapterId], $existing[$chapterId]);
+                }
+            }
+
+            foreach ($values as $value) {
+                $value = trim(strval($value));
+                if ($value === '')
+                    continue;
+                $normalized = self::normalizeDictValue($value);
+                $storeValue = $isHw ? self::hwTypeStoreValue($value) : $value;
+                $length = function_exists('mb_strlen') ? mb_strlen($storeValue, 'UTF-8') : strlen($storeValue);
+                $warned = false;
+                foreach ($chapters as $chapterId => $chapterObjtypes) {
+                    if (! isset($known[$chapterId][$normalized])) {
+                        if ($length > 255) {
+                            $errors[] = array('header' => $header, 'value' => $value, 'msg' => 'option is longer than 255 characters');
+                            continue;
+                        }
+                        try {
+                            DALObject::addDictValue($chapterId, $storeValue);
+                            $known[$chapterId][$normalized] = self::dictDisplayValue($storeValue);
+                            $added[] = array('header' => $header, 'value' => $value, 'objtypes' => $chapterObjtypes);
+                            continue;
+                        } catch (Exception $e) {
+                            // 可能是同時有其他匯入新增了同一個選項（唯一索引），重查一次，已存在就當作既有選項
+                            $recheck = DALObject::getDictValues(array($chapterId));
+                            if (isset($recheck[$chapterId]))
+                                self::rememberDictValues($known[$chapterId], $recheck[$chapterId]);
+                            if (! isset($known[$chapterId][$normalized])) {
+                                $errors[] = array('header' => $header, 'value' => $value, 'msg' => $e->getMessage());
+                                continue;
+                            }
+                        }
+                    }
+                    // 既有選項：HW Type 匯入時不分大小寫比對，不用提醒；一般 dict 欄位只差大小寫或空白時，匯入會對不到而存成空值
+                    $existingValue = $known[$chapterId][$normalized];
+                    if (! $isHw && ! $warned && $existingValue !== $value) {
+                        $warnings[] = array('header' => $header, 'value' => $value,
+                                            'msg' => "same as existing option \"{$existingValue}\" except case or spaces, not added. Please use \"{$existingValue}\"");
+                        $warned = true;
+                    }
+                }
+            }
+        }
+
+        return array(empty($errors), array('added' => $added, 'errors' => $errors, 'warnings' => $warnings, 'skipped' => $skipped));
+    }
+
+    // 記錄既有選項：正規化後的值 => 匯入比對用的顯示值（同一正規化值有多筆時保留第一筆）
+    private static function rememberDictValues(&$knownChapter, $dictValues) {
+        foreach ($dictValues as $dictValue) {
+            $normalized = self::normalizeDictValue($dictValue);
+            if (! isset($knownChapter[$normalized]))
+                $knownChapter[$normalized] = self::dictDisplayValue($dictValue);
+        }
+    }
+
+    // 匯入比對用的顯示值，與 DALObject::getDictAttrValueListByName 的轉換相同：[[文字|網址]] 取文字、%GPASS%/%GSKIP% 換成空白
+    private static function dictDisplayValue($value) {
+        $value = strval($value);
+        if (preg_match('/^\[\[(.+)\]\]$/', $value, $matches)) {
+            $s = explode('|', $matches[1]);
+            $value = trim($s[0]);
+        }
+        return str_replace(array('%GPASS%', '%GSKIP%'), ' ', $value);
+    }
+
+    // 選項比對用：%GPASS%/%GSKIP% 換成空白、[[文字|網址]] 取文字、去前後空白、轉小寫
+    private static function normalizeDictValue($value) {
+        $value = strval($value);
+        if (preg_match('/^\[\[(.+)\]\]$/', $value, $matches)) {
+            $s = explode('|', $matches[1]);
+            $value = trim($s[0]);
+        }
+        $value = str_replace(array('%GPASS%', '%GSKIP%'), ' ', $value);
+        $value = trim($value);
+        return function_exists('mb_strtolower') ? mb_strtolower($value, 'UTF-8') : strtolower($value);
+    }
+
+    // HW Type 新增時的存法：第一個空白前為廠商，存成「廠商%GPASS%其餘」；沒有空白或已含標記時照原值
+    private static function hwTypeStoreValue($value) {
+        if (strpos($value, '%GPASS%') !== false || strpos($value, '%GSKIP%') !== false)
+            return $value;
+        $parts = preg_split('/\s+/', $value, 2);
+        if (count($parts) < 2 || $parts[1] === '')
+            return $value;
+        return $parts[0] . '%GPASS%' . $parts[1];
+    }
+
 }
 ?>

@@ -1273,5 +1273,85 @@ class DALObject {
 
         return $ret;
     }
+
+    /*
+     * 2026.12.07 匯入時依 Option List 新增選項（F04.06）
+     * 查詢 dict 欄位在指定物件類型下使用的選項清單（chapter）
+     * $isHwType 為 true 時查 HW Type（Attribute id 2），否則依欄位名稱查
+     * 回傳 array(chapter_id => array(物件類型名稱, ...))
+     */
+    public static function getDictChapters($attrName, $isHwType, $objtypeNames)
+    {
+        $ret = array();
+        if (empty($objtypeNames))
+            return $ret;
+
+        $params = array();
+        $attrSQL = 'A.id = 2';
+        if (! $isHwType) {
+            $attrSQL = 'A.name = ?';
+            $params[] = $attrName;
+        }
+        $marks = implode(',', array_fill(0, count($objtypeNames), '?'));
+        $params = array_merge($params, array_values($objtypeNames));
+
+        $result = usePreparedSelectBlade ("SELECT AM.chapter_id, OT.dict_value AS objtype_name FROM AttributeMap AS AM
+                                           JOIN Attribute AS A ON A.id = AM.attr_id
+                                           JOIN Dictionary AS OT ON OT.dict_key = AM.objtype_id AND OT.chapter_id = 1
+                                           WHERE A.type = 'dict' AND AM.chapter_id IS NOT NULL
+                                           AND {$attrSQL} AND OT.dict_value IN ({$marks})", $params);
+
+        while ($row = $result->fetch (PDO::FETCH_ASSOC))
+        {
+            $chapterId = intval($row['chapter_id']);
+            if (! isset($ret[$chapterId]))
+                $ret[$chapterId] = array();
+            if (! in_array($row['objtype_name'], $ret[$chapterId]))
+                $ret[$chapterId][] = $row['objtype_name'];
+        }
+        unset($result);
+
+        return $ret;
+    }
+
+    /*
+     * 2026.12.07 取得選項清單（chapter）中既有的選項值
+     * 回傳 array(chapter_id => array(dict_value, ...))
+     */
+    public static function getDictValues($chapterIds)
+    {
+        $ret = array();
+        if (empty($chapterIds))
+            return $ret;
+
+        $marks = implode(',', array_fill(0, count($chapterIds), '?'));
+        $result = usePreparedSelectBlade ("SELECT chapter_id, dict_value FROM Dictionary WHERE chapter_id IN ({$marks})",
+                                          array_values($chapterIds));
+
+        while ($row = $result->fetch (PDO::FETCH_ASSOC))
+        {
+            $ret[intval($row['chapter_id'])][] = $row['dict_value'];
+        }
+        unset($result);
+
+        return $ret;
+    }
+
+    /*
+     * 2026.12.07 在選項清單（chapter）新增一個選項，回傳新的 dict_key
+     */
+    public static function addDictValue($chapterId, $value)
+    {
+        usePreparedInsertBlade
+        (
+            'Dictionary',
+            array
+            (
+                'chapter_id' => $chapterId,
+                'dict_value' => $value,
+            )
+        );
+        return lastInsertID();
+    }
 }
 ?>
