@@ -1418,6 +1418,15 @@ class BZObject {
     public static function common_check_object_diff($object_id,$new_data) {
         //echo "$object_id";
         $objInfo = BZObject::get_object_detail($object_id,True)[1];
+        // 2026.12.10 保留位置時以原位置比對，避免已上架的資產每次同步都被判定為有變更（F04）
+        if (! empty($new_data['keep_position'])) {
+            foreach (array('location_id', 'row_id', 'rack_id', 'units', 'zerou') as $pos_key) {
+                if (array_key_exists($pos_key, $objInfo))
+                    $new_data[$pos_key] = $objInfo[$pos_key];
+                else
+                    unset($new_data[$pos_key]);
+            }
+        }
         $is_extend_attr = True;
         $rawInfo = BZObject::common_check_object_format($objInfo,$is_extend_attr);
         $is_extend_attr = False;
@@ -1902,7 +1911,8 @@ class BZObject {
                     }
                 }
             } else {
-                $position_to_empty = True;
+                // 2026.12.10 import 沒送位置欄位時不清空原位置（F04）
+                $position_to_empty = empty($data['keep_position']);
             }
 
             if ($position_to_empty) {
@@ -2272,6 +2282,10 @@ class BZObject {
                         //check create/update procedure
                         $idendify = $obj_type_name. "_" . $row_commname;
                         $newobject['id'] = (isset($obj_objtype_comname[$idendify]))? $obj_objtype_comname[$idendify] : NULL;
+
+                        // 2026.12.10 完全沒送位置欄位（如 FiMo 同步腳本）時保留原位置；Excel 匯入每欄都會送出，不受影響（F04）
+                        $newobject['keep_position'] = ! (array_key_exists('location', $data) || array_key_exists('row', $data)
+                                                        || array_key_exists('rack', $data) || array_key_exists('rack u', $data));
 
                         //set positions
                         if ((! empty($data['location'])) && (! empty($data['row'])) && (! empty($data['rack']))) {
